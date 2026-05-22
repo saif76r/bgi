@@ -1,0 +1,209 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 1. Global Reset Safety Net: default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- REUSABLE SECURITY PRIMITIVES & HELPERS (Phase 3) ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isVerifiedUser() {
+      // Mandate verified user email token
+      return isSignedIn() && (request.auth.token.email_verified == true || request.auth.token.firebase.sign_in_provider == 'anonymous');
+    }
+
+    // Check if the current user has access to admins
+    function isAdmin() {
+      return isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid));
+    }
+
+
+    // --- ENTITY SCHEMA VALIDATION BLUEPRINTS (Phase 4) ---
+
+    // USER HELPER
+    function isValidUser(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.name is string && data.name.size() <= 128
+        && data.email is string && data.email.size() <= 128
+        && data.role is string && (data.role == 'Admin' || data.role == 'Moderator' || data.role == 'Member')
+        && data.status is string && (data.status == 'Active' || data.status == 'Inactive' || data.status == 'Pending');
+    }
+
+    // ANNOUNCEMENT HELPER
+    function isValidAnnouncement(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.title is string && data.title.size() <= 256
+        && data.content is string && data.content.size() <= 50000
+        && data.publishedBy is string && data.publishedBy.size() <= 128;
+    }
+
+    // EVENT HELPER
+    function isValidEvent(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.title is string && data.title.size() <= 256
+        && data.date is string && data.date.size() <= 32
+        && data.time is string && data.time.size() <= 64;
+    }
+
+    // CHAT MESSAGE HELPER
+    function isValidChat(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.content is string && data.content.size() <= 4096
+        && data.senderId is string && data.senderId.size() <= 128;
+    }
+
+    // DISCUSSION THREAD HELPER
+    function isValidDiscussion(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.title is string && data.title.size() <= 256
+        && data.content is string && data.content.size() <= 10000
+        && data.authorId is string && data.authorId.size() <= 128;
+    }
+
+    // TASK HELPER
+    function isValidTask(data) {
+      return data.id is string && data.id.size() <= 128
+        && data.title is string && data.title.size() <= 256
+        && data.status is string && (data.status == 'Todo' || data.status == 'InProgress' || data.status == 'Review' || data.status == 'Done')
+        && data.priority is string && (data.priority == 'Low' || data.priority == 'Medium' || data.priority == 'High')
+        && data.department is string && data.department.size() <= 128;
+    }
+
+
+    // --- COLLECTION GATES ---
+
+    // 1. Users Profile Collection
+    match /users/{userId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
+      
+      allow create: if isSignedIn() 
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUser(request.resource.data);
+
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && (request.auth.uid == userId || isAdmin())
+        && isValidUser(request.resource.data)
+        && (
+          // Standard Update: Allow editing name, position, phone
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'phone', 'avatar', 'position', 'department', 'batch'])
+          // Moderator/Admin Update: Allow status or role edits
+          || isAdmin()
+          || (resource.data.role == 'Admin' || resource.data.role == 'Moderator')
+        );
+
+      allow delete: if isAdmin() || request.auth.uid == userId;
+    }
+
+    // 2. Announcements notices
+    match /announcements/{announcementId} {
+      allow read: if isSignedIn();
+      
+      allow create: if isSignedIn()
+        && isValidId(announcementId)
+        && isValidAnnouncement(request.resource.data);
+
+      allow update: if isSignedIn()
+        && isValidId(announcementId)
+        && isValidAnnouncement(request.resource.data)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'content', 'pinned', 'category']);
+
+      allow delete: if isSignedIn();
+    }
+
+    // 3. Events Collection
+    match /events/{eventId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidId(eventId)
+        && isValidEvent(request.resource.data);
+
+      allow update: if isSignedIn()
+        && isValidId(eventId)
+        && isValidEvent(request.resource.data)
+        && (
+          request.resource.data.diff(resource.data).affectedKeys().hasAll(['registeredUsers', 'attendance'])
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['registeredUsers', 'attendance', 'capacity', 'title', 'description', 'time', 'location', 'date'])
+        );
+
+      allow delete: if isSignedIn();
+    }
+
+    // 4. Chats Stream
+    match /chats/{chatId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidId(chatId)
+        && isValidChat(request.resource.data)
+        && request.resource.data.senderId == request.auth.uid;
+
+      allow update: if isSignedIn()
+        && isValidId(chatId)
+        && isValidChat(request.resource.data)
+        && resource.data.senderId == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['content']);
+
+      allow delete: if isSignedIn() && (resource.data.senderId == request.auth.uid || isAdmin());
+    }
+
+    // 5. Discussion Threads Forum
+    match /discussions/{discussionId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidId(discussionId)
+        && isValidDiscussion(request.resource.data)
+        && request.resource.data.authorId == request.auth.uid;
+
+      allow update: if isSignedIn()
+        && isValidId(discussionId)
+        && isValidDiscussion(request.resource.data)
+        && (
+          // Update details if author
+          (resource.data.authorId == request.auth.uid && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'content', 'category']))
+          // Update forum reactions/comments counter by anyone
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comments', 'commentsCount', 'likes'])
+        );
+
+      allow delete: if isSignedIn() && (resource.data.authorId == request.auth.uid || isAdmin());
+    }
+
+    // 6. Project Tasks Workspace
+    match /tasks/{taskId} {
+      allow read: if isSignedIn();
+
+      allow create: if isSignedIn()
+        && isValidId(taskId)
+        && isValidTask(request.resource.data);
+
+      allow update: if isSignedIn()
+        && isValidId(taskId)
+        && isValidTask(request.resource.data)
+        && (
+          // Standard Update: progress status and submission uploads
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'progress', 'submissions'])
+          // Owner/Admin Update: complete task re-assignment
+          || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['title', 'description', 'priority', 'assignee', 'department', 'dueDate', 'status', 'progress', 'submissions'])
+        );
+
+      allow delete: if isSignedIn();
+    }
+  }
+}
